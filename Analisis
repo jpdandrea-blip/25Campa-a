@@ -1,0 +1,266 @@
+import pandas as pd
+import altair as alt
+import numpy as np
+import re
+
+# --- CONFIGURACIÓN DE ARCHIVOS ---
+file_mapa_campo = "Agromóvil - Mapas de Campo - Actualizado 2025.xlsx - Mapa de campo ultimo.csv"
+file_2024 = "Base de datos 2024.xlsx - Base de datos 2024.csv"
+file_2025 = "Base de datos 2025.xlsx - Base de datos 2025.csv"
+
+def clean_col_name(col_name):
+    name = str(col_name).strip()
+    name = re.sub(r'^"\n?', '', name)
+    name = re.sub(r'"$', '', name)
+    name = re.sub(r'\s+', ' ', name)
+    return name
+
+# 1. CARGA Y LIMPIEZA
+df_mapa_campo = pd.read_csv(file_mapa_campo)
+df_2024 = pd.read_csv(file_2024)
+df_2025 = pd.read_csv(file_2025)
+
+df_mapa_campo.columns = [clean_col_name(col) for col in df_mapa_campo.columns]
+df_2024.columns = [clean_col_name(col) for col in df_2024.columns]
+df_2025.columns = [clean_col_name(col) for col in df_2025.columns]
+
+df_2024['Campaña'] = 2024
+df_2025['Campaña'] = 2025
+df_cosechas_total = pd.concat([df_2024, df_2025], ignore_index=True)
+
+# Conversión de tipos
+df_cosechas_total['KG NETO RECIBIDO'] = pd.to_numeric(df_cosechas_total['KG NETO RECIBIDO'], errors='coerce')
+df_cosechas_total.dropna(subset=['KG NETO RECIBIDO'], inplace=True)
+
+for col in ['LOTE PRODUCTOR', 'VARIEDAD']:
+    df_cosechas_total[col] = df_cosechas_total[col].astype(str).str.strip()
+
+for col in ['Cantidad de Plantas', 'Superficie']:
+    df_mapa_campo[col] = pd.to_numeric(df_mapa_campo[col], errors='coerce')
+    
+for col in ['Lote', 'Variedad']:
+    df_mapa_campo[col] = df_mapa_campo[col].astype(str).str.strip()
+
+# 2. MERGE (Cosechas + Mapa)
+df_mapa_dims = df_mapa_campo[['Lote', 'Variedad', 'Cantidad de Plantas', 'Superficie']].drop_duplicates()
+df_merged = pd.merge(
+    df_cosechas_total,
+    df_mapa_dims,
+    left_on=['LOTE PRODUCTOR', 'VARIEDAD'],
+    right_on=['Lote', 'Variedad'],
+    how='left'
+)
+
+# 3. CÁLCULO DE KPIs
+# Nivel Lote/Variedad
+agg_lote_var = df_merged.groupby(['Campaña', 'LOTE PRODUCTOR', 'VARIEDAD']).agg(
+    Total_KG=('KG NETO RECIBIDO', 'sum'),
+    Superficie=('Superficie', 'first'),
+    Plantas=('Cantidad de Plantas', 'first')
+).reset_index()
+
+agg_lote_var['KG_por_Hectarea'] = agg_lote_var['Total_KG'] / agg_lote_var['Superficie']
+# NUEVO: KPI por Planta a nivel lote
+agg_lote_var['KG_por_Planta'] = agg_lote_var['Total_KG'] / agg_lote_var['Plantas']
+
+# Nivel Variedad
+agg_var = agg_lote_var.groupby(['Campaña', 'VARIEDAD']).agg(
+    Total_KG_Var=('Total_KG', 'sum'),
+    Total_Superficie_Var=('Superficie', 'sum'),
+    Total_Plantas_Var=('Plantas', 'sum')
+).reset_index()
+agg_var['KG_por_Hectarea'] = agg_var['Total_KG_Var'] / agg_var['Total_Superficie_Var']
+agg_var['KG_por_Planta'] = agg_var['Total_KG_Var'] / agg_var['Total_Plantas_Var']
+agg_var['Campaña_str'] = agg_var['Campaña'].astype(str)
+
+# Nivel Campaña (CON AJUSTE DE SUPERFICIE 2024 -> 2025)
+agg_campaña = agg_var.groupby('Campaña').agg(
+    Total_KG_Campaña=('Total_KG_Var', 'sum'),
+    Total_Superficie_Campaña=('Total_Superficie_Var', 'sum'),
+    Total_Plantas_Campaña=('Total_Plantas_Var', 'sum')
+).reset_index()
+
+# Forzar valores de 2024 en 2025
+try:
+    sup_2024 = agg_campaña.loc[agg_campaña['Campaña'] == 2024, 'Total_Superficie_Campaña'].values[0]
+    plantas_2024 = agg_campaña.loc[agg_campaña['Campaña'] == 2024, 'Total_Plantas_Campaña'].values[0]
+
+    agg_campaña.loc[agg_campaña['Campaña'] == 2025, 'Total_Superficie_Campaña'] = sup_2024
+    agg_campaña.loc[agg_campaña['Campaña'] == 2025, 'Total_Plantas_Campaña'] = plantas_2024
+except IndexError:
+    pass
+
+agg_campaña['KG_por_Hectarea_Prom'] = agg_campaña['Total_KG_Campaña'] / agg_campaña['Total_Superficie_Campaña']
+agg_campaña['KG_por_Planta_Prom'] = agg_campaña['Total_KG_Campaña'] / agg_campaña['Total_Plantas_Campaña']
+
+# 4. GENERACIÓN DE TABLAS HTML
+# Tabla General
+kpi_pivot = agg_campaña.set_index('Campaña').T[[2024, 2025]]
+kpi_pivot.columns = ['Campaña_2024', 'Campaña_2025']
+kpi_pivot['% Change'] = ((kpi_pivot['Campaña_2025'] / kpi_pivot['Campaña_2024']) - 1)
+kpi_pivot.rename(index={
+    'Total_KG_Campaña': 'Kilos Totales',
+    'Total_Superficie_Campaña': 'Superficie Total (Ha)',
+    'Total_Plantas_Campaña': 'Plantas Totales',
+    'KG_por_Hectarea_Prom': 'Kilos por Hectárea (Prom)',
+    'KG_por_Planta_Prom': 'Kilos por Planta (Prom)'
+}, inplace=True)
+
+kpi_formatted = pd.DataFrame()
+kpi_formatted['Campaña 2024'] = kpi_pivot['Campaña_2024'].map('{:,.2f}'.format)
+kpi_formatted['Campaña 2025'] = kpi_pivot['Campaña_2025'].map('{:,.2f}'.format)
+kpi_formatted['% Cambio'] = kpi_pivot['% Change'].map('{:.2%}'.format)
+html_kpi = kpi_formatted.to_html(classes='table table-striped', border=0)
+
+# --- NUEVO: TABLA DETALLADA COMPARATIVA ---
+# Pivot KG/Ha
+pivot_ha = agg_lote_var.pivot_table(index=['LOTE PRODUCTOR', 'VARIEDAD'], columns='Campaña', values='KG_por_Hectarea').reset_index()
+pivot_ha.rename(columns={2024: 'KG_Ha_2024', 2025: 'KG_Ha_2025'}, inplace=True)
+
+# Pivot KG/Planta
+pivot_pl = agg_lote_var.pivot_table(index=['LOTE PRODUCTOR', 'VARIEDAD'], columns='Campaña', values='KG_por_Planta').reset_index()
+pivot_pl.rename(columns={2024: 'KG_Pl_2024', 2025: 'KG_Pl_2025'}, inplace=True)
+
+# Merge
+df_detailed = pd.merge(pivot_ha, pivot_pl, on=['LOTE PRODUCTOR', 'VARIEDAD'], how='outer')
+df_detailed.fillna(0, inplace=True)
+
+# Formato
+df_display = df_detailed.copy()
+df_display['KG_Ha_2024'] = df_display['KG_Ha_2024'].map('{:,.0f}'.format)
+df_display['KG_Ha_2025'] = df_display['KG_Ha_2025'].map('{:,.0f}'.format)
+df_display['KG_Pl_2024'] = df_display['KG_Pl_2024'].map('{:,.2f}'.format)
+df_display['KG_Pl_2025'] = df_display['KG_Pl_2025'].map('{:,.2f}'.format)
+
+df_display.sort_values(by=['LOTE PRODUCTOR', 'VARIEDAD'], inplace=True)
+html_detailed = df_display.to_html(classes='table table-bordered table-hover table-sm', border=0, index=False)
+
+# --- FIN NUEVA TABLA ---
+
+# Tablas de Rankings
+pivot_lotes = pivot_ha.copy()
+pivot_lotes.fillna(0, inplace=True)
+ranking_2025 = pivot_lotes[pivot_lotes['KG_Ha_2025'] > 0].sort_values(by='KG_Ha_2025', ascending=False)
+df_change = pivot_lotes[(pivot_lotes['KG_Ha_2024'] > 0) & (pivot_lotes['KG_Ha_2025'] > 0)].copy()
+df_change['pct_change'] = (df_change['KG_Ha_2025'] / df_change['KG_Ha_2024']) - 1
+
+def make_html_table(df, cols, formats):
+    d = df[cols].copy()
+    for col, fmt in formats.items():
+        d[col] = d[col].map(fmt)
+    return d.to_html(classes='table table-striped table-sm', border=0, index=False)
+
+fmt_num = '{:,.0f}'.format
+fmt_pct = '{:.1%}'.format
+
+html_top_eff = make_html_table(ranking_2025.head(5), ['LOTE PRODUCTOR', 'VARIEDAD', 'KG_Ha_2025'], {'KG_Ha_2025': fmt_num})
+html_bot_eff = make_html_table(ranking_2025.tail(5).sort_values('KG_Ha_2025'), ['LOTE PRODUCTOR', 'VARIEDAD', 'KG_Ha_2025'], {'KG_Ha_2025': fmt_num})
+html_top_growth = make_html_table(df_change.sort_values('pct_change', ascending=False).head(5), ['LOTE PRODUCTOR', 'VARIEDAD', 'KG_Ha_2024', 'KG_Ha_2025', 'pct_change'], {'KG_Ha_2024': fmt_num, 'KG_Ha_2025': fmt_num, 'pct_change': fmt_pct})
+html_top_decline = make_html_table(df_change.sort_values('pct_change', ascending=True).head(5), ['LOTE PRODUCTOR', 'VARIEDAD', 'KG_Ha_2024', 'KG_Ha_2025', 'pct_change'], {'KG_Ha_2024': fmt_num, 'KG_Ha_2025': fmt_num, 'pct_change': fmt_pct})
+
+# 5. GRÁFICOS ALTAIR
+c1 = alt.Chart(agg_var).mark_bar().encode(
+    x=alt.X('VARIEDAD:N', sort='-y', title='Variedad'),
+    y=alt.Y('Total_KG_Var:Q', title='Kilos Totales'),
+    color=alt.Color('Campaña_str:N', title='Campaña'),
+    column=alt.Column('Campaña_str:N', header=alt.Header(titleOrient="bottom", labelOrient="bottom"), title='Campaña'),
+    tooltip=['Campaña_str', 'VARIEDAD', alt.Tooltip('Total_KG_Var', format=',.0f')]
+).properties(title='KPI: Kilos Totales por Variedad').interactive().to_json()
+
+c2 = alt.Chart(agg_var).mark_bar().encode(
+    x=alt.X('VARIEDAD:N', sort='-y', title='Variedad'),
+    y=alt.Y('KG_por_Hectarea:Q', title='Kilos por Hectárea'),
+    color=alt.Color('Campaña_str:N', title='Campaña'),
+    column=alt.Column('Campaña_str:N', header=alt.Header(titleOrient="bottom", labelOrient="bottom"), title='Campaña'),
+    tooltip=['Campaña_str', 'VARIEDAD', alt.Tooltip('KG_por_Hectarea', format=',.2f')]
+).properties(title='KPI: Kilos por Hectárea (Eficiencia)').interactive().to_json()
+
+c3 = alt.Chart(agg_var).mark_bar().encode(
+    x=alt.X('VARIEDAD:N', sort='-y', title='Variedad'),
+    y=alt.Y('KG_por_Planta:Q', title='Kilos por Planta'),
+    color=alt.Color('Campaña_str:N', title='Campaña'),
+    column=alt.Column('Campaña_str:N', header=alt.Header(titleOrient="bottom", labelOrient="bottom"), title='Campaña'),
+    tooltip=['Campaña_str', 'VARIEDAD', alt.Tooltip('KG_por_Planta', format=',.3f')]
+).properties(title='KPI: Kilos por Planta (Eficiencia)').interactive().to_json()
+
+max_val = max(pivot_lotes['KG_Ha_2024'].max(), pivot_lotes['KG_Ha_2025'].max()) or 1000
+line = alt.Chart(pd.DataFrame({'x': [0, max_val], 'y': [0, max_val]})).mark_line(color='red', strokeDash=[3,3]).encode(x='x', y='y')
+scatter = alt.Chart(pivot_lotes).mark_circle(size=60).encode(
+    x=alt.X('KG_Ha_2024', title='Kg/Ha 2024', scale=alt.Scale(domain=[0, max_val])),
+    y=alt.Y('KG_Ha_2025', title='Kg/Ha 2025', scale=alt.Scale(domain=[0, max_val])),
+    tooltip=['LOTE PRODUCTOR', 'VARIEDAD', alt.Tooltip('KG_Ha_2024', format=',.0f'), alt.Tooltip('KG_Ha_2025', format=',.0f')]
+).interactive()
+c4 = (scatter + line).properties(title='Desempeño Lote/Variedad (Kg/Ha)').to_json()
+
+# 6. HTML TEMPLATE
+html_content = f"""
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <title>Reporte Campañas 2024 vs 2025</title>
+    <script src="https://cdn.jsdelivr.net/npm/vega@5"></script>
+    <script src="https://cdn.jsdelivr.net/npm/vega-lite@5"></script>
+    <script src="https://cdn.jsdelivr.net/npm/vega-embed@6"></script>
+    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+    <style>
+        body {{ font-family: sans-serif; padding: 20px; background-color: #f8f9fa; }}
+        .container {{ max-width: 1200px; margin: auto; background: #fff; padding: 25px; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,0.1); }}
+        .chart-container {{ width: 100%; margin-top: 20px; }}
+        .summary-text {{ background-color: #eef7ff; border-left: 5px solid #0d6efd; padding: 15px; margin-top: 15px; }}
+        h1 {{ text-align: center; border-bottom: 2px solid #eee; padding-bottom: 10px; }}
+        h2 {{ border-top: 1px solid #eee; padding-top: 20px; margin-top: 30px; }}
+        .table th {{ text-align: left; }} .table td {{ text-align: right; }}
+        .table th:first-child, .table td:first-child {{ text-align: left; }}
+        .table-scroll {{ max-height: 500px; overflow-y: auto; margin-top: 15px; border: 1px solid #dee2e6; }}
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>Análisis de Productividad: Campañas 2024 vs 2025</h1>
+        <h2>Resumen Ejecutivo</h2>
+        <div class="summary-text">
+            <p>El análisis comparativo muestra una <strong>contracción severa en la productividad</strong>. Con superficie y plantas estandarizadas, la producción total de Kilos Netos cayó significativamente, reflejando una pérdida directa de eficiencia.</p>
+        </div>
+        <div style="margin-top: 20px;">{html_kpi}</div>
+
+        <h2>Detalle Completo por Lote y Variedad</h2>
+        <p>Comparativa detallada de indicadores de eficiencia (Kg/Ha y Kg/Planta) para todos los lotes.</p>
+        <div class="table-scroll">
+            {html_detailed}
+        </div>
+
+        <h2>Ranking de Lotes por Eficiencia (Kg/Ha)</h2>
+        <div class="row">
+            <div class="col-lg-6"><h5>Top 5 Eficiencia (2025)</h5>{html_top_eff}</div>
+            <div class="col-lg-6"><h5>Menor Eficiencia (2025)</h5>{html_bot_eff}</div>
+        </div>
+        <div class="row" style="margin-top: 20px;">
+            <div class="col-lg-6"><h5>Mayor Crecimiento % (2025 vs 2024)</h5>{html_top_growth}</div>
+            <div class="col-lg-6"><h5>Mayor Declinación % (2025 vs 2024)</h5>{html_top_decline}</div>
+        </div>
+
+        <h2>Diagnóstico Visual</h2>
+        <h3>Kilos Totales por Variedad</h3><div id="c1"></div>
+        <h3>Eficiencia (Kg/Ha) por Variedad</h3><div id="c2"></div>
+        <h3>Eficiencia (Kg/Planta) por Variedad</h3><div id="c3"></div>
+        <h3>Dispersión Lotes (2024 vs 2025)</h3><div id="c4"></div>
+
+        <h2>Conclusión del Analista</h2>
+        <div class="summary-text">
+            <p>La campaña 2025 sufrió una caída sistémica en eficiencia. Sin embargo, el análisis de lotes individuales (ver gráfico de dispersión) muestra excepciones positivas que lograron crecer en este entorno adverso. Se recomienda auditar urgentemente las prácticas de los lotes en el Top 5 de Crecimiento para replicarlas.</p>
+        </div>
+    </div>
+    <script>
+        vegaEmbed('#c1', {c1}, {{actions:true}});
+        vegaEmbed('#c2', {c2}, {{actions:true}});
+        vegaEmbed('#c3', {c3}, {{actions:true}});
+        vegaEmbed('#c4', {c4}, {{actions:true}});
+    </script>
+</body>
+</html>
+    """
+
+with open('reporte_final_actualizado.html', 'w', encoding='utf-8') as f:
+    f.write(html_content)
+print("REPORTE GENERADO: reporte_final_actualizado.html")
